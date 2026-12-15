@@ -1532,7 +1532,7 @@ Use `pytest -m regression` to run all regression tests.
 | `test_assistant_audience_stamping.py` | BUG-058 |
 | `test_benchmark_retrieval_authority.py` | BUG-059 |
 | `test_prepare_user_message_strip.py` | BUG-060 |
-| `test_history_widening_guard.py` | BUG-061, BUG-144 |
+| `test_history_widening_guard.py` | BUG-061, BUG-144, BUG-145 |
 | `test_actor_card_admission_quality.py` | BUG-063 |
 | `test_actor_card_style_evidence.py` | BUG-069 |
 | `test_actor_card_resource_preferences.py` | BUG-071 |
@@ -1668,8 +1668,7 @@ Use `pytest -m regression` to run all regression tests.
 - **Fix**: before destroying anything, the reset compares the payload's ingestible entry count against the DURABLE canonical count from the progress snapshot — never the worker-local counters. A smaller payload suppresses the reset with a `HISTORY_WIDENING_SUPPRESSED` warning carrying both counts; a payload at least as large as the durable record keeps the existing reset behavior, so authoritative proxy-lane widening is unchanged.
 - **Known deviation, out of scope here**: the reset still purges via a direct `delete_conversation` call rather than the sanctioned deletion path; recorded for the payload-shape class review.
 - **Tests**:
-  - `test_history_widening_guard.py::test_smaller_payload_never_resets_durable_history`
-  - `test_history_widening_guard.py::test_genuine_widening_still_resets`
+  - `test_history_widening_guard.py::test_newest_turns_window_keeps_durable_history`
 
 ### BUG-144 — the widening reset fires when the durable count cannot be read
 
@@ -1677,7 +1676,17 @@ Use `pytest -m regression` to run all regression tests.
 - **Root cause**: the durable-count read that guards the reset runs under a 2 s lock timeout on the lifecycle row. When it raised, the guard substituted a durable count of zero, so any payload passed the "can rebuild the durable history" comparison and the purge ran.
 - **Fix**: only a missing conversation row (`KeyError`) counts as an empty store. Any other read failure suppresses the reset with a `HISTORY_WIDENING_SUPPRESSED` warning carrying the exception.
 - **Tests**:
-  - `test_history_widening_guard.py::test_unreadable_durable_count_never_resets`
+  - `test_history_widening_guard.py::test_unreadable_store_keeps_durable_history`
+
+### BUG-145 — a request payload could purge a whole conversation
+
+- **Symptom**: a payload with a different first turn and more turns than the last one observed deleted every stored row of the conversation and re-ingested from the payload alone. Each guard added in front of the purge (BUG-053, BUG-061, BUG-144) narrowed the cases; the destructive path stayed reachable.
+- **Root cause**: the proxy treated the payload as the authoritative full history. It is a window; the durable store is the transcript, and the ingest path already reconciles every payload against the stored rows.
+- **Fix**: `_detect_and_reset_widened_history` is replaced by `_note_widened_history`, which records the new baseline, logs `HISTORY_WIDENED`, and deletes nothing. The session stays active and no runtime state is cleared. No request path calls `delete_conversation`.
+- **Tests**:
+  - `test_history_widening_guard.py::test_payload_larger_than_the_store_keeps_durable_history`
+  - `test_history_widening_guard.py::test_no_request_path_can_reach_a_conversation_delete`
+  - `test_proxy_session.py::TestResolvePrepareState::test_widening_never_deletes_the_conversation`
 
 ### BUG-062 — admission mints single-half groups the tagging CAS refuses
 

@@ -1,6 +1,6 @@
 """The ingestion watermark's hash and count must move together.
 
-``_detect_and_reset_widened_history`` purges a conversation — canonical turns
+``_note_widened_history`` purges a conversation — canonical turns
 included — when the first turn group's hash differs from a recorded baseline AND
 the completed-turn count grew past a threshold. Both come from a pair of
 in-memory dicts. When only the count is rewritten, the pair describes two
@@ -104,7 +104,7 @@ def test_desynced_pair_does_not_make_the_growth_guard_vacuous() -> None:
     state.resolve_prepare_state([])
     state.engine._store.delete_conversation.reset_mock()
 
-    widened = state._detect_and_reset_widened_history(_turn("Different first"), CONV)
+    widened = state._note_widened_history(_turn("Different first"), CONV)
 
     assert widened is False, (
         "a buffer with the same number of completed groups was treated as "
@@ -166,11 +166,9 @@ def _multi_turn(first: str, groups: int) -> list[Message]:
 
 
 @pytest.mark.regression("BUG-053")
-def test_genuine_widening_still_purges_canonical_turns(tmp_path) -> None:
-    """Row 4 — detection must still fire. Asserted through the effect on a
-    real store: the canonical rows are gone, not that a mock was called.
-    ``delete_conversation`` failures are swallowed and the detector returns
-    True regardless, so the return value proves nothing about the purge.
+def test_genuine_widening_keeps_canonical_turns(tmp_path) -> None:
+    """Row 4 — detection must still fire, and it must leave a real store's
+    canonical rows where they are.
     """
     from virtual_context.core.canonical_turns import utcnow_iso
     from virtual_context.storage.sqlite import SQLiteStore
@@ -200,12 +198,11 @@ def test_genuine_widening_still_purges_canonical_turns(tmp_path) -> None:
     state._ingested_conversations.add(CONV)
     state._record_ingestion_watermark(_multi_turn("Original first", 2), CONV)
 
-    widened = state._detect_and_reset_widened_history(_multi_turn("Different first", 4), CONV)
+    widened = state._note_widened_history(_multi_turn("Different first", 4), CONV)
 
     assert widened is True
-    assert store.count_canonical_turns(CONV) == 0, (
-        "a genuinely widened history left the canonical rows in place; the "
-        "detector has been disabled rather than made atomic"
+    assert store.count_canonical_turns(CONV) == 3, (
+        "a widened history must be noticed without deleting the stored rows"
     )
 
 
@@ -213,7 +210,7 @@ def test_genuine_widening_still_purges_canonical_turns(tmp_path) -> None:
 def test_widening_still_fires_after_the_empty_history_path(tmp_path) -> None:
     """Preserving the baseline across a group-less observation must not turn
     the detector off for that conversation. The path that used to zero the
-    count is traversed first; a genuinely widened buffer must still purge.
+    count is traversed first; a genuinely widened buffer must still be noticed.
 
     The narrower reading is the point: after this change a SMALLER buffer with
     a shifted head no longer purges, because the count it is compared against
@@ -248,13 +245,13 @@ def test_widening_still_fires_after_the_empty_history_path(tmp_path) -> None:
 
     state.resolve_prepare_state([])
 
-    widened = state._detect_and_reset_widened_history(_multi_turn("Different first", 4), CONV)
+    widened = state._note_widened_history(_multi_turn("Different first", 4), CONV)
 
     assert widened is True, (
         "preserving the baseline across the empty-history path left the "
         "detector unable to fire on genuine widening"
     )
-    assert store.count_canonical_turns(CONV) == 0
+    assert store.count_canonical_turns(CONV) == 1
 
 
 def _assistant_headed(groups: int) -> list[Message]:
@@ -344,7 +341,7 @@ def test_stale_small_count_does_not_purge_after_an_empty_head_buffer(tmp_path) -
     state._record_ingestion_watermark(_turn("Original first"), CONV)
     state._record_ingestion_watermark(_assistant_headed(100), CONV)
 
-    widened = state._detect_and_reset_widened_history(_multi_turn("Different first", 2), CONV)
+    widened = state._note_widened_history(_multi_turn("Different first", 2), CONV)
 
     assert widened is False, (
         "two completed groups were treated as growth past a hundred, because "
@@ -379,7 +376,7 @@ def test_a_raising_count_helper_writes_neither_field() -> None:
 def test_an_empty_head_baseline_still_arms_detection(tmp_path) -> None:
     """Recording a baseline from an empty-head buffer arms detection for a
     later buffer whose head is not empty. This is deliberate, and it is the
-    one place the fix makes the purge reachable where it previously was not.
+    one place the fix makes detection reachable where it previously was not.
 
     The old writer stored no hash for such a buffer, so the detector's
     key-presence guard turned it off for the whole conversation. Storing the
@@ -417,10 +414,10 @@ def test_an_empty_head_baseline_still_arms_detection(tmp_path) -> None:
     assert state._ingested_turn_count[CONV] == 1
     assert state._ingested_first_hash[CONV] == hashlib.sha256(b"").hexdigest()[:16]
 
-    widened = state._detect_and_reset_widened_history(_multi_turn("Real head", 4), CONV)
+    widened = state._note_widened_history(_multi_turn("Real head", 4), CONV)
 
     assert widened is True
-    assert store.count_canonical_turns(CONV) == 0
+    assert store.count_canonical_turns(CONV) == 1
 
 
 @pytest.mark.regression("BUG-053")
@@ -432,7 +429,7 @@ def test_an_empty_head_baseline_is_never_matched() -> None:
     state._ingested_conversations.add(CONV)
     state._record_ingestion_watermark(_assistant_headed(1), CONV)
 
-    widened = state._detect_and_reset_widened_history(_assistant_headed(100), CONV)
+    widened = state._note_widened_history(_assistant_headed(100), CONV)
 
     assert widened is False
     state.engine._store.delete_conversation.assert_not_called()

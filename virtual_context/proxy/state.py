@@ -564,8 +564,8 @@ class ProxyState:
         passthrough trigger; the watermark inequality is unrelated to
         whether the assembler can add value. Cold-start (no compaction
         and no tag-index entries) is the only legitimate passthrough
-        criterion from this gate; ``manual_override`` and
-        ``history_widening`` continue to short-circuit independently.
+        criterion from this gate; ``manual_override`` continues to
+        short-circuit independently.
         """
         conversation_id = self.engine.config.conversation_id
         if self._manual_passthrough:
@@ -580,9 +580,7 @@ class ProxyState:
             return SessionState.ACTIVE, None
 
         if conversation_id in self._ingested_conversations and not self._restore_readiness_pending:
-            widened = self._detect_and_reset_widened_history(history_messages, conversation_id)
-            if widened:
-                return SessionState.PASSTHROUGH, "history_widening"
+            self._note_widened_history(history_messages, conversation_id)
             return SessionState.ACTIVE, None
 
         if self._can_activate_from_persisted_state(history_messages):
@@ -594,9 +592,7 @@ class ProxyState:
 
         self._restore_readiness_pending = False
         if conversation_id in self._ingested_conversations:
-            widened = self._detect_and_reset_widened_history(history_messages, conversation_id)
-            if widened:
-                return SessionState.PASSTHROUGH, "history_widening"
+            self._note_widened_history(history_messages, conversation_id)
 
         reason = "initial_ingest" if not self._has_retrievable_content() else "restore_not_ready"
         self._ingested_conversations.discard(conversation_id)
@@ -3478,31 +3474,19 @@ class ProxyState:
             self._record_ingestion_watermark(history_messages, conversation_id)
         return True
 
-    def _detect_and_reset_widened_history(
+    def _note_widened_history(
         self, history_messages: list[Message], conversation_id: str,
     ) -> bool:
-        """Detect if the client's history prefix shifted (widening) and, when
-        it has, RESET the conversation by purging persisted state so the next
-        request re-ingests from scratch.
+        """Notice that the client's history prefix shifted, and keep everything.
 
-        DUAL-ACTION CONTRACT (F-1 audit, ): this function detects
-        AND mutates. It is NOT a side-effect-free predicate. When widening
-        is detected it calls ``_store.delete_conversation(conversation_id)``
-        which purges 21 Postgres tables for this conversation plus its
-        per-conversation media directory, invalidates the Redis session
-        cache, and clears in-memory runtime state via
-        ``_clear_runtime_state``. The function name is deliberately verbose
-        (``_detect_and_reset_*`` rather than ``_check_*``) so every call
-        site reads as "this might destroy persisted data" without requiring
-        the reader to open the docstring. The destructive behavior is
-        intentional: when the client's history buffer grew larger than the
-        prefix we previously ingested, the previous canonical rows do not
-        align with the new payload and grafting more turns onto them
-        produces incoherent state. A full re-ingest from scratch is the
-        correct response.
+        A different first turn together with a larger turn count means the
+        client's buffer now reaches further back than the one last observed.
+        That is recorded as the new baseline and logged. Nothing is deleted
+        and no runtime state is cleared: the durable record is the transcript,
+        a request payload is only a window onto it, and the ingest path
+        reconciles every payload against the stored rows on its own.
 
-        Returns True if widening was detected and state was reset for
-        re-ingestion.
+        Returns True when a widening was observed.
         """
         import hashlib
         if not history_messages or conversation_id not in self._ingested_first_hash:
@@ -3523,73 +3507,13 @@ class ProxyState:
         if new_turns <= old_turns * (1 + threshold):
             return False  # Not enough growth — likely aging, not widening
 
-        # The reset's premise is that the incoming payload IS the client's
-        # authoritative full history, so re-ingesting from it can rebuild
-        # everything the purge destroys. A payload holding fewer ingestible
-        # entries than the durable canonical record cannot be that history:
-        # on single-turn completion lanes the payload is a working window
-        # (newest turns, post-compaction survivors), and the in-memory
-        # baseline counters above undercount what is durably stored. The
-        # comparison is therefore against the DURABLE count, never the
-        # worker-local one, and a smaller payload suppresses the reset —
-        # destroying more than the payload can rebuild is never correct.
-        payload_entries = len(history_messages)
-        try:
-            durable_entries = int(
-                self.engine._store.read_progress_snapshot(
-                    conversation_id,
-                ).total_ingestible,
-            )
-        except KeyError:
-            # No conversation row: nothing durable exists to destroy.
-            durable_entries = 0
-        except Exception:
-            # A failed read (lock or statement timeout, lost connection) is
-            # not evidence of an empty store. The reset is irreversible, so
-            # an unknown durable count suppresses it.
-            logger.warning(
-                "HISTORY_WIDENING_SUPPRESSED conversation=%s payload_entries=%d "
-                "old_turns=%d new_turns=%d: the durable history count could "
-                "not be read; skipping reset",
-                conversation_id, payload_entries, old_turns, new_turns,
-                exc_info=True,
-            )
-            return False
-        if payload_entries < durable_entries:
-            logger.warning(
-                "HISTORY_WIDENING_SUPPRESSED conversation=%s payload_entries=%d "
-                "durable_entries=%d old_turns=%d new_turns=%d: the payload "
-                "cannot rebuild the durable history; skipping reset",
-                conversation_id, payload_entries, durable_entries,
-                old_turns, new_turns,
-            )
-            return False
-
         logger.info(
             "HISTORY_WIDENED conversation=%s old_hash=%s new_hash=%s old_turns=%d new_turns=%d "
-            "threshold=%.0f%% — clearing state and re-ingesting",
+            "threshold=%.0f%% — durable history kept; payload reconciled by ingest",
             conversation_id, old_first_hash, new_first_hash,
             old_turns, new_turns, threshold * 100,
         )
-        logger.info(
-            "INGEST History widened: %d->%d turns, prefix changed -- full re-ingest (conversation=%s)",
-            old_turns, new_turns, conversation_id,
-        )
-
-        # Clear all conversation state
-        try:
-            self.engine._store.delete_conversation(conversation_id)
-        except Exception as e:
-            logger.warning("Failed to delete conversation during widening reset: %s", e)
-        # Invalidate Redis cache — separate from store deletion so a store failure
-        # doesn't leave a stale snapshot that resurrects the purged conversation
-        try:
-            if hasattr(self.engine, '_session_cache') and self.engine._session_cache:
-                self.engine._session_cache.delete_conversation(conversation_id)
-        except Exception:
-            pass
-        self._clear_runtime_state(conversation_id)
-
+        self._record_ingestion_watermark(history_messages, conversation_id)
         return True
 
     def _rebind_engine_references(self) -> None:
@@ -4001,10 +3925,8 @@ class ProxyState:
         """
         conversation_id = self.engine.config.conversation_id
         if conversation_id in self._ingested_conversations and not self.has_pending_indexing():
-            # Check for history widening even after ingestion is "done"
-            self._detect_and_reset_widened_history(history_messages, conversation_id)
-            if conversation_id in self._ingested_conversations:
-                return  # No widening detected
+            self._note_widened_history(history_messages, conversation_id)
+            return
         with self._ingestion_lock:
             if conversation_id in self._ingested_conversations:
                 return
@@ -4077,10 +3999,8 @@ class ProxyState:
         """
         conversation_id = self.engine.config.conversation_id
         if conversation_id in self._ingested_conversations and not self.has_pending_indexing():
-            # Check for history widening even after ingestion is "done"
-            self._detect_and_reset_widened_history(history_messages, conversation_id)
-            if conversation_id in self._ingested_conversations:
-                return
+            self._note_widened_history(history_messages, conversation_id)
+            return
         # Defense-in-depth: refuse to spawn the legacy thread if another
         # worker holds the ingestion lease. The server-side gate in
         # ``prepare_payload`` already handles the primary path; this catches
