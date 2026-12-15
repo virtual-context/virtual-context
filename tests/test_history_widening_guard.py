@@ -127,3 +127,48 @@ def test_genuine_widening_still_resets(tmp_path: Path):
         assert _durable_rows(state) == 0, "the reset must have purged the rows"
     finally:
         state.engine.close()
+
+
+@pytest.mark.regression("BUG-144")
+def test_unreadable_durable_count_never_resets(tmp_path: Path, caplog, monkeypatch):
+    """A failed durable-count read is not proof that nothing is stored."""
+    from tests.test_handle_prepare_payload import _make_proxy_state
+
+    state = _make_proxy_state(tmp_path)
+    try:
+        conv = state.engine.config.conversation_id
+        _seed_turns(state, [
+            "first question", "first answer",
+            "second question", "second answer",
+            "third question", "third answer",
+        ])
+        state._ingested_conversations.add(conv)
+        state._record_ingestion_watermark(
+            _pairs("first question", "first answer"), conv,
+        )
+        window = _pairs(
+            "third question", "third answer",
+            "fourth question", "fourth answer",
+        )
+
+        real_read = state.engine._store.read_progress_snapshot
+
+        def _lock_timeout(_conversation_id):
+            raise RuntimeError("canceling statement due to lock timeout")
+
+        monkeypatch.setattr(
+            state.engine._store._store, "read_progress_snapshot", _lock_timeout,
+        )
+        with caplog.at_level(logging.WARNING):
+            widened = state._detect_and_reset_widened_history(window, conv)
+        monkeypatch.setattr(
+            state.engine._store._store, "read_progress_snapshot", real_read,
+        )
+
+        assert widened is False, "an unreadable durable count must never reset"
+        assert _durable_rows(state) == 6, "durable history must survive"
+        assert any(
+            "HISTORY_WIDENING_SUPPRESSED" in rec.message for rec in caplog.records
+        ), caplog.records
+    finally:
+        state.engine.close()

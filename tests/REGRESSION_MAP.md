@@ -1532,7 +1532,7 @@ Use `pytest -m regression` to run all regression tests.
 | `test_assistant_audience_stamping.py` | BUG-058 |
 | `test_benchmark_retrieval_authority.py` | BUG-059 |
 | `test_prepare_user_message_strip.py` | BUG-060 |
-| `test_history_widening_guard.py` | BUG-061 |
+| `test_history_widening_guard.py` | BUG-061, BUG-144 |
 | `test_actor_card_admission_quality.py` | BUG-063 |
 | `test_actor_card_style_evidence.py` | BUG-069 |
 | `test_actor_card_resource_preferences.py` | BUG-071 |
@@ -1670,6 +1670,14 @@ Use `pytest -m regression` to run all regression tests.
 - **Tests**:
   - `test_history_widening_guard.py::test_smaller_payload_never_resets_durable_history`
   - `test_history_widening_guard.py::test_genuine_widening_still_resets`
+
+### BUG-144 — the widening reset fires when the durable count cannot be read
+
+- **Symptom**: a conversation with thousands of durable turns is purged by the widening reset (`HISTORY_WIDENED` then `delete_conversation`) although every earlier request in the same minute logged `HISTORY_WIDENING_SUPPRESSED` for the same payload shape.
+- **Root cause**: the durable-count read that guards the reset runs under a 2 s lock timeout on the lifecycle row. When it raised, the guard substituted a durable count of zero, so any payload passed the "can rebuild the durable history" comparison and the purge ran.
+- **Fix**: only a missing conversation row (`KeyError`) counts as an empty store. Any other read failure suppresses the reset with a `HISTORY_WIDENING_SUPPRESSED` warning carrying the exception.
+- **Tests**:
+  - `test_history_widening_guard.py::test_unreadable_durable_count_never_resets`
 
 ### BUG-062 — admission mints single-half groups the tagging CAS refuses
 

@@ -3540,8 +3540,21 @@ class ProxyState:
                     conversation_id,
                 ).total_ingestible,
             )
-        except Exception:
+        except KeyError:
+            # No conversation row: nothing durable exists to destroy.
             durable_entries = 0
+        except Exception:
+            # A failed read (lock or statement timeout, lost connection) is
+            # not evidence of an empty store. The reset is irreversible, so
+            # an unknown durable count suppresses it.
+            logger.warning(
+                "HISTORY_WIDENING_SUPPRESSED conversation=%s payload_entries=%d "
+                "old_turns=%d new_turns=%d: the durable history count could "
+                "not be read; skipping reset",
+                conversation_id, payload_entries, old_turns, new_turns,
+                exc_info=True,
+            )
+            return False
         if payload_entries < durable_entries:
             logger.warning(
                 "HISTORY_WIDENING_SUPPRESSED conversation=%s payload_entries=%d "
