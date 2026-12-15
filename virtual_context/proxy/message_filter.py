@@ -2649,8 +2649,8 @@ class ReducibleItem:
     """An item in the payload that can be reduced to save tokens."""
     msg_index: int          # index into the messages list
     block_index: int        # index into message content blocks (-1 for string content)
-    category: str           # thinking_sig, tool_result, tool_result_last2, vc_context, conversation_text, image
-    size_bytes: int         # current size in bytes
+    category: str           # thinking_sig, tool_result, tool_result_last2, vc_context, conversation_text, repeated_text, image
+    size_bytes: int         # current size in bytes (repeated_text: bytes a later message repeats)
     location: str           # "messages" or "system" — where the item lives
 
 
@@ -2665,7 +2665,9 @@ def _estimated_reduction_bytes(item: ReducibleItem) -> int:
     if item.category in {"tool_result", "conversation_text"}:
         return max(item.size_bytes - 480, 0)
     if item.category == "tool_result_last2":
-        return max(item.size_bytes - 520, 0)
+        return max(item.size_bytes - 600, 0)
+    if item.category == "repeated_text":
+        return item.size_bytes
     if item.category == "vc_context":
         return max(item.size_bytes // 2, 0)
     if item.category == "image":
@@ -2682,7 +2684,8 @@ def _plan_budget_reductions(
 
     Budget enforcement is the last resort and may reach into protected turns,
     so it always trims the oldest material first: a newer turn is never cut
-    while an older one is still intact.
+    while an older one is still intact.  Text that a later message repeats
+    goes before everything else, since dropping it loses nothing.
     """
     if deficit_tokens <= 0 or remaining_slots <= 0:
         return []
@@ -2692,6 +2695,7 @@ def _plan_budget_reductions(
     ordered = sorted(
         (item for item in items if _estimated_reduction_bytes(item) > 0),
         key=lambda item: (
+            item.category != "repeated_text",
             item.location != "system",
             item.msg_index,
             item.block_index if item.block_index >= 0 else -1,
@@ -2723,6 +2727,56 @@ def _mutation_safe_reduction_order(items: list[ReducibleItem]) -> list[Reducible
         reverse=True,
     )
     return [*system_items, *message_items]
+
+
+_KEEP_RECENT_TOOL_OUTPUTS = 2
+_REPEAT_MIN_LINE_CHARS = 60
+_REPEAT_MIN_BLOCK_CHARS = 2000
+_REPEAT_MIN_SAVING_CHARS = 1000
+_TEXT_BLOCK_TYPES = ("text", "input_text", "output_text")
+
+
+def _iter_text_blocks(messages: list[dict], fmt: PayloadFormat | None):
+    """Yield ``(msg_index, block_index, role, text)`` for conversation text, in payload order."""
+    for mi, msg in enumerate(messages):
+        if not isinstance(msg, dict) or _is_protected_instruction_item(msg, fmt):
+            continue
+        role = msg.get("role", "")
+        content = msg.get("content")
+        if isinstance(content, str):
+            yield mi, -1, role, content
+        elif isinstance(content, list):
+            for bi, block in enumerate(content):
+                if isinstance(block, dict) and block.get("type") in _TEXT_BLOCK_TYPES:
+                    text = block.get("text", "")
+                    if isinstance(text, str):
+                        yield mi, bi, role, text
+
+
+def _repeat_key(line: str) -> str:
+    key = line.strip()
+    return key if len(key) >= _REPEAT_MIN_LINE_CHARS else ""
+
+
+def _repeated_text_savings(
+    messages: list[dict], fmt: PayloadFormat | None,
+) -> dict[tuple[int, int], int]:
+    """Bytes of each text block that a later message of the same role repeats line for line.
+
+    A host that attaches the running chat history to every message sends the
+    same lines many times over; only the newest copy has to reach the model.
+    """
+    savings: dict[tuple[int, int], int] = {}
+    later: dict[str, set[str]] = {}
+    for mi, bi, role, text in reversed(list(_iter_text_blocks(messages, fmt))):
+        seen = later.setdefault(role, set())
+        lines = text.split("\n")
+        if len(text) >= _REPEAT_MIN_BLOCK_CHARS and seen:
+            repeated = sum(len(line) + 1 for line in lines if _repeat_key(line) in seen)
+            if repeated >= _REPEAT_MIN_SAVING_CHARS:
+                savings[(mi, bi)] = repeated
+        seen.update(key for key in map(_repeat_key, lines) if key)
+    return savings
 
 
 def scan_reducible_items(
@@ -2768,6 +2822,14 @@ def scan_reducible_items(
                     msg_index=-1, block_index=si, category="vc_context",
                     size_bytes=len(text), location="system",
                 ))
+
+    # -- Text a later message repeats ------------------------------------
+    for (mi, bi), repeated in _repeated_text_savings(messages, fmt).items():
+        items.append(ReducibleItem(
+            msg_index=mi, block_index=bi, category="repeated_text",
+            size_bytes=repeated, location="messages",
+        ))
+        _seen.add((mi, bi))
 
     # -- Tool outputs (via format method) -------------------------------
     for tool_out in fmt.iter_tool_outputs(body):
@@ -2940,7 +3002,9 @@ def apply_reduction(
     elif item.category == "tool_result":
         return _reduce_tool_result(body, item, fmt, store, conversation_id)
     elif item.category == "tool_result_last2":
-        return _reduce_tool_result_last2(body, item, fmt)
+        return _reduce_tool_result_last2(body, item, fmt, store, conversation_id)
+    elif item.category == "repeated_text":
+        return _reduce_repeated_text(body, item, fmt)
     elif item.category == "vc_context":
         return _reduce_vc_context(body, item)
     elif item.category == "conversation_text":
@@ -3017,20 +3081,100 @@ def _reduce_tool_result(
     return item.size_bytes - len(stub_text)
 
 
-def _reduce_tool_result_last2(body: dict, item: ReducibleItem, fmt: PayloadFormat) -> int:
-    """Truncate a recent tool result (head+tail) using fmt.replace_tool_output_content()."""
+def _reduce_tool_result_last2(
+    body: dict, item: ReducibleItem, fmt: PayloadFormat,
+    store=None, conversation_id: str = "",
+) -> int:
+    """Replace a tool result inside the newest turns with a restorable stub.
+
+    The model may still be working from this output, so it is only reduced
+    when the full text can be stored and fetched back; otherwise it is left
+    whole and the payload stays over budget.  The newest outputs of the
+    payload, the ones the model is about to act on, are never reduced.
+    """
     tool_out = _find_tool_output_info(body, item, fmt)
-    if tool_out is None:
+    if tool_out is None or store is None:
+        return 0
+    newest = list(fmt.iter_tool_outputs(body))[-_KEEP_RECENT_TOOL_OUTPUTS:]
+    if any(recent.carrier is tool_out.carrier for recent in newest):
         return 0
 
     tc_str = tool_out.content
     if len(tc_str) <= 500:
         return 0
-    head = tc_str[:200]
-    tail = tc_str[-200:]
-    truncated = f"{head}\n\n[... {len(tc_str) - 400} chars truncated ...]\n\n{tail}"
-    fmt.replace_tool_output_content(body, tool_out, truncated)
-    return len(tc_str) - len(truncated)
+    tool_name = ""
+    arguments = None
+    for tc_info in fmt.iter_tool_calls(body):
+        if tc_info.call_id == tool_out.call_id:
+            tool_name, arguments = tc_info.name, tc_info.arguments
+            break
+    ref = f"tool_{hashlib.sha256(tc_str.encode()).hexdigest()[:12]}"
+    args_summary = _summarise_arguments(arguments)
+    try:
+        store.store_tool_output(
+            ref=ref, conversation_id=conversation_id,
+            tool_name=tool_name, command=args_summary, turn=-1,
+            content=tc_str, original_bytes=len(tc_str.encode("utf-8")),
+        )
+    except Exception:
+        logger.warning("BUDGET_ENFORCE: failed to store ref=%s", ref, exc_info=True)
+        return 0
+    head = " ".join(tc_str[:_STUB_PREVIEW_CHARS].split()).replace('"', "'")
+    stub_text = (
+        f"[budget-reduced tool output ref={ref}"
+        f" | tool={tool_name or 'unknown'}"
+        f' args="{args_summary}"'
+        f' | preview="{head}..."'
+        f' | call vc_restore_tool(ref="{ref}")]'
+    )
+    if len(stub_text) >= len(tc_str):
+        return 0
+    fmt.replace_tool_output_content(body, tool_out, stub_text)
+    return len(tc_str) - len(stub_text)
+
+
+def _reduce_repeated_text(body: dict, item: ReducibleItem, fmt: PayloadFormat) -> int:
+    """Drop the lines of one text block that a later message of the same role repeats."""
+    msgs = fmt.get_messages(body)
+    if item.msg_index >= len(msgs):
+        return 0
+    msg = msgs[item.msg_index]
+    content = msg.get("content")
+    if item.block_index == -1:
+        text = content if isinstance(content, str) else None
+    elif isinstance(content, list) and item.block_index < len(content):
+        text = content[item.block_index].get("text")
+    else:
+        text = None
+    if not isinstance(text, str):
+        return 0
+
+    role = msg.get("role", "")
+    later: set[str] = set()
+    for mi, bi, other_role, other in _iter_text_blocks(msgs, fmt):
+        if other_role == role and (mi, bi) > (item.msg_index, item.block_index):
+            later.update(key for key in map(_repeat_key, other.split("\n")) if key)
+
+    kept: list[str] = []
+    dropped = 0
+    for line in text.split("\n"):
+        if _repeat_key(line) in later:
+            dropped += len(line) + 1
+            continue
+        if dropped:
+            kept.append(f"[... {dropped} chars repeated in a later message ...]")
+            dropped = 0
+        kept.append(line)
+    if dropped:
+        kept.append(f"[... {dropped} chars repeated in a later message ...]")
+    reduced = "\n".join(kept)
+    if len(reduced) >= len(text):
+        return 0
+    if item.block_index == -1:
+        msg["content"] = reduced
+    else:
+        content[item.block_index]["text"] = reduced
+    return len(text) - len(reduced)
 
 
 def _reduce_vc_context(body: dict, item: ReducibleItem) -> int:

@@ -195,6 +195,15 @@ Use `pytest -m regression` to run all regression tests.
   - `test_hint_search_rule.py`
   - `test_context_hint_no_inline_rebuild.py::test_redis_latest_slot_ignores_hints_rendered_by_another_hint_builder`
 
+### PROXY-043 — Budget enforcement cut the running turn's tool outputs to 400 characters
+
+- **Symptom**: an agent reading files inside one turn received each read as a 200-character head and tail with `[... N chars truncated ...]` between them, re-read the same file in ever smaller slices, and gave up; nothing could bring the cut text back.
+- **Root cause**: over budget, `scan_reducible_items` found nothing left to reduce except tool outputs inside the newest two turns, and `_reduce_tool_result_last2` truncated all of them in place without storing them. User messages that each carried the same chat history were not candidates at all.
+- **Fix**: lines of a text block that a later message of the same role repeats are dropped first (`repeated_text`), leaving a marker and the message's own words. A tool output inside the newest turns is only replaced by a stored, restorable stub with a preview; the newest two outputs of the payload are never reduced, and without a store the outputs are left whole.
+- **Tests**:
+  - `test_budget_enforcement_recent_outputs.py`
+  - `test_budget_enforcement.py::TestApplyReduction::test_truncate_tool_result_last2`
+
 ### PROXY-042 — Offered VC tools changed with each turn's history
 
 - **Symptom**: the first model call of a turn rarely reused the provider's prompt cache from the previous turn; the top-level tool list differed between turns.
@@ -1451,6 +1460,7 @@ Use `pytest -m regression` to run all regression tests.
 | `test_history_catchup.py` | BUG-094 |
 | `test_pool_fill_measurement.py` | BUG-095 |
 | `test_curation_memo.py` | BUG-096 |
+| `test_budget_enforcement_recent_outputs.py` | PROXY-043 |
 | `test_vc_tools_fixed_catalogue.py` | PROXY-042 |
 | `test_hint_search_rule.py` | BUG-121 |
 | `test_postgres_schema_once.py` | BUG-122 |

@@ -250,9 +250,10 @@ class TestApplyReduction:
         item = ReducibleItem(msg_index=0, block_index=0, category="tool_result_last2",
                              size_bytes=10000, location="messages")
         freed = apply_reduction(body, item, detect_format(body))
-        assert freed > 0
+        # The newest output is what the model is acting on: it stays whole.
+        assert freed == 0
         tr = body["messages"][0]["content"][0]
-        assert len(tr.get("content", "")) < 10000
+        assert tr.get("content", "") == "x" * 10000
 
     def test_truncate_conversation_text_string(self):
         msgs = [
